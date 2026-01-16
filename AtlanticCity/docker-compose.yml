@@ -1,0 +1,238 @@
+# ============================================================================
+# Docker Compose - Atlantic City Bulk Upload System
+# Orquestación completa de microservicios
+# ============================================================================
+
+version: '3.8'
+
+services:
+  # ==========================================================================
+  # INFRAESTRUCTURA
+  # ==========================================================================
+
+  # PostgreSQL - Base de datos principal
+  postgres:
+    image: postgres:16-alpine
+    container_name: atlantic-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres123
+      POSTGRES_MULTIPLE_DATABASES: control_db,auth_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-multiple-dbs.sh:/docker-entrypoint-initdb.d/init-multiple-dbs.sh
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - atlantic-network
+
+  # RabbitMQ - Mensajería
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: atlantic-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672" # AMQP
+      - "15672:15672" # Management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "check_running" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - atlantic-network
+
+  # SeaweedFS Master - Almacenamiento de archivos
+  seaweedfs-master:
+    image: chrislusf/seaweedfs:latest
+    container_name: atlantic-seaweedfs-master
+    command: master -ip=seaweedfs-master -port=9333
+    ports:
+      - "9333:9333"
+      - "19333:19333"
+    volumes:
+      - seaweedfs_master:/data
+    networks:
+      - atlantic-network
+
+  # SeaweedFS Volume
+  seaweedfs-volume:
+    image: chrislusf/seaweedfs:latest
+    container_name: atlantic-seaweedfs-volume
+    command: volume -mserver="seaweedfs-master:9333" -port=8080 -ip=seaweedfs-volume -max=100
+    ports:
+      - "8080:8080"
+    volumes:
+      - seaweedfs_volume:/data
+    depends_on:
+      - seaweedfs-master
+    networks:
+      - atlantic-network
+
+  # MailHog - Servidor SMTP para desarrollo
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: atlantic-mailhog
+    ports:
+      - "1025:1025" # SMTP
+      - "8025:8025" # Web UI
+    networks:
+      - atlantic-network
+
+  # ==========================================================================
+  # MICROSERVICIOS
+  # ==========================================================================
+
+  # API Gateway - YARP
+  api-gateway:
+    build:
+      context: ./src
+      dockerfile: Gateways/ApiGateway/Dockerfile
+    container_name: atlantic-api-gateway
+    ports:
+      - "5000:80"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+    depends_on:
+      - auth-api
+      - control-api
+      - notification-api
+    networks:
+      - atlantic-network
+
+  # Auth API - Autenticación
+  auth-api:
+    build:
+      context: ./src
+      dockerfile: Services/Auth/Auth.API/Dockerfile
+    container_name: atlantic-auth-api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ConnectionStrings__DefaultConnection=Host=postgres;Database=auth_db;Username=postgres;Password=postgres123
+      - Jwt__Key=AtlanticCity-SuperSecretKey-MinLength32Characters!
+      - Jwt__Issuer=AtlanticCity.Auth
+      - Jwt__Audience=AtlanticCity.Services
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - atlantic-network
+
+  # Control API - Gestión de cargas
+  control-api:
+    build:
+      context: ./src
+      dockerfile: Services/Control/Control.API/Dockerfile
+    container_name: atlantic-control-api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ConnectionStrings__DefaultConnection=Host=postgres;Database=control_db;Username=postgres;Password=postgres123
+      - Jwt__Key=AtlanticCity-SuperSecretKey-MinLength32Characters!
+      - Jwt__Issuer=AtlanticCity.Auth
+      - Jwt__Audience=AtlanticCity.Services
+      - SeaweedFS__MasterUrl=http://seaweedfs-master:9333
+      - SeaweedFS__VolumeUrl=http://seaweedfs-volume:8080
+      - RabbitMQ__HostName=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__UserName=guest
+      - RabbitMQ__Password=guest
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      seaweedfs-master:
+        condition: service_started
+      seaweedfs-volume:
+        condition: service_started
+    networks:
+      - atlantic-network
+
+  # Worker Service - Procesamiento de archivos
+  worker-service:
+    build:
+      context: ./src
+      dockerfile: Services/Worker/Worker.Service/Dockerfile
+    container_name: atlantic-worker-service
+    environment:
+      - DOTNET_ENVIRONMENT=Development
+      - ConnectionStrings__DefaultConnection=Host=postgres;Database=control_db;Username=postgres;Password=postgres123
+      - SeaweedFS__MasterUrl=http://seaweedfs-master:9333
+      - SeaweedFS__VolumeUrl=http://seaweedfs-volume:8080
+      - RabbitMQ__HostName=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__UserName=guest
+      - RabbitMQ__Password=guest
+      - RabbitMQ__ExchangeName=bulk-upload-exchange
+      - RabbitMQ__QueueName=bulk-upload-queue
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      seaweedfs-volume:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - atlantic-network
+
+  # Notification API - Notificaciones
+  notification-api:
+    build:
+      context: ./src
+      dockerfile: Services/Notification/Notification.API/Dockerfile
+    container_name: atlantic-notification-api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - Smtp__Host=mailhog
+      - Smtp__Port=1025
+      - Smtp__UseSsl=false
+      - Smtp__FromEmail=noreply@atlanticcity.com
+      - Smtp__FromName=Atlantic City System
+    depends_on:
+      - mailhog
+    networks:
+      - atlantic-network
+
+  # ==========================================================================
+  # FRONTEND
+  # ==========================================================================
+
+  frontend:
+    build:
+      context: ./src/Frontend/bulk-upload-app
+      dockerfile: Dockerfile
+    container_name: atlantic-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - REACT_APP_API_URL=http://localhost:5000
+    depends_on:
+      - api-gateway
+    networks:
+      - atlantic-network
+
+# ==========================================================================
+# VOLUMES
+# ==========================================================================
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  seaweedfs_master:
+  seaweedfs_volume:
+
+    # ==========================================================================
+    # NETWORKS
+    # ==========================================================================
+networks:
+  atlantic-network:
+    driver: bridge
